@@ -108,6 +108,7 @@ _sweep_state = {
     "limit": None,
     "min_age_hours": 0,
     "stopped": None,  # why it ended before the last MLA
+    "rate_limited": False,  # ML answered 429 and it left the rest for the next batch: not an error
 }
 _sweep_lock = threading.Lock()
 
@@ -1203,6 +1204,10 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
                 params["scroll_id"] = scroll_id
             url = f"https://api.mercadolibre.com/users/{seller_id}/items/search"
             res = ml_api_get(url, headers=headers, params=params)
+            if res.status_code == 429:
+                print("⚠️ sweep: 429 de ML en la enumeración, corto acá")
+                _sweep_state["rate_limited"] = True
+                return
             if res.status_code != 200:
                 print(f"❌ sweep: enumeración status={res.status_code}, abort")
                 _sweep_state["errors"] += 1
@@ -1329,8 +1334,7 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
                     print(f"🔍 sweep: batch flushed, processed={_sweep_state['processed']}/{len(to_process)}")
             except RateLimited:
                 print(f"⚠️ sweep: 429 de ML en {mla_id}, corto acá. processed={_sweep_state['processed']}/{len(to_process)}")
-                _sweep_state["errors"] += 1
-                _sweep_state["stopped"] = "ML answered 429"
+                _sweep_state["rate_limited"] = True
                 break
             except Exception as e:
                 print(f"⚠️ shipping_cost {mla_id}: error {e}")
@@ -5627,6 +5631,7 @@ def admin_sweep_shipping_costs():
             "limit": limit,
             "min_age_hours": min_age_hours,
             "stopped": None,
+            "rate_limited": False,
         })
 
         # El thread se crea y arranca DENTRO del lock. Cuando estaba afuera, el

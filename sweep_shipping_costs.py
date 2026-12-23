@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Trigger /admin/sweep-shipping-costs and poll status until done. Cron-friendly.
 
-Exit codes: 0 done (a few MLAs may have no cost at ML), 1 it stopped early or at least half failed, 2 and 3 it did not
-start, 4 not done in --timeout-min.
+Exit codes: 0 done (a few MLAs may have no cost at ML) or ML answered 429 (a retry would list everything again; the
+next run goes on), 1 it stopped early or at least half failed, 2 and 3 it did not start, 4 not done in --timeout-min.
 """
 import argparse
 import json
@@ -76,7 +76,12 @@ def main():
             print(f"OK done: {state}")
             errors = state.get("errors") or 0
             half_failed = errors > 0 and errors >= (state.get("processed") or 0)
-            return 1 if state.get("stopped") or half_failed else 0
+            if state.get("stopped"):
+                return 1
+            if state.get("rate_limited"):
+                print("WARNING: ML answered 429; the next run goes on from here")
+                return 0
+            return 1 if half_failed else 0
     print("X timeout reached before sweep finished")
     return 4
 

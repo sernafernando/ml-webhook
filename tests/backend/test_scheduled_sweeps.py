@@ -68,7 +68,7 @@ class _Conn:
 def sweep(monkeypatch):
     """Runs a sweep over `active` and returns the MLAs it quoted and the ones it stored."""
 
-    def run(active, ages, limit=None, min_age_hours=0, limited=(), no_cost=(), flush_error=None):
+    def run(active, ages, limit=None, min_age_hours=0, limited=(), no_cost=(), flush_error=None, listing=200):
         quoted, stored = [], []
 
         def quote(mla, *_a, stop_on_429=False, **_k):
@@ -100,11 +100,11 @@ def sweep(monkeypatch):
         monkeypatch.setattr(app_module, "get_token", lambda: "T")
         monkeypatch.setattr(app_module.psycopg2, "connect", lambda *a, **k: _Conn(ages))
         monkeypatch.setattr(app_module, "ml_api_get",
-                            lambda url, **k: _Resp(200, {"results": list(active), "scroll_id": None}))
+                            lambda url, **k: _Resp(listing, {"results": list(active), "scroll_id": None}))
         monkeypatch.setattr(app_module, "_items_for_shipping", lambda mlas, headers: {})
         monkeypatch.setattr(app_module, "_quote_seller_shipping", quote)
         monkeypatch.setattr(app_module, "execute_values", store)
-        app_module._sweep_state.update(processed=0, skipped=0, errors=0, running=True, stopped=None)
+        app_module._sweep_state.update(processed=0, skipped=0, errors=0, running=True, stopped=None, rate_limited=False)
         app_module._sweep_seller_shipping_costs(limit, False, min_age_hours)
         return quoted, stored
 
@@ -151,7 +151,20 @@ def test_without_a_limit_it_does_every_one(sweep):
 def test_it_stops_when_ml_says_too_many_requests_and_keeps_what_it_had(sweep):
     quoted, stored = sweep(["A", "B", "C"], {"A": 90, "B": 80, "C": 70}, limited=["B"])
     assert (quoted, stored) == (["A", "B"], ["A"])
-    assert "429" in app_module._sweep_state["stopped"]
+    state = app_module._sweep_state
+    assert (state["rate_limited"], state["stopped"], state["errors"]) == (True, None, 0)
+
+
+@pytest.mark.parametrize(("listing", "rate_limited"), [(429, True), (500, False)])
+def test_the_listing_can_also_get_a_429(listing, rate_limited, sweep):
+    assert sweep(["A"], {}, listing=listing) == ([], [])
+    assert app_module._sweep_state["rate_limited"] == rate_limited
+    assert bool(app_module._sweep_state["stopped"]) != rate_limited
+
+
+def test_what_it_had_before_a_429_and_could_not_store_is_told(sweep):
+    sweep(["A", "B"], {"A": 90, "B": 80}, limited=["B"], flush_error=RuntimeError("db"))
+    assert app_module._sweep_state["stopped"]
 
 
 def test_a_batch_that_is_not_stored_is_told(sweep):
@@ -172,20 +185,25 @@ def test_a_429_of_ml_ends_the_quote_of_a_sweep_and_not_the_one_of_a_webhook(limi
     assert (quote and quote["sale_price"]) == (webhook_price and item["price"])
 
 
-@pytest.mark.parametrize(("state", "code"), [
-    ({"processed": 100, "errors": 0, "stopped": None}, 0),
-    ({"processed": 97, "errors": 3, "stopped": None}, 0),  # a few publications ML has no cost for
-    ({"processed": 50, "errors": 50}, 1),
-    ({"processed": 0, "errors": 1}, 1),
-    ({"processed": 40, "errors": 1, "stopped": "429"}, 1),
-    ({"processed": 0, "errors": 0}, 0),  # nothing old enough
+@pytest.mark.parametrize(("state", "code", "warned"), [
+    ({"processed": 100, "errors": 0, "stopped": None}, 0, False),
+    ({"processed": 97, "errors": 3, "stopped": None}, 0, False),  # a few publications ML has no cost for
+    ({"processed": 50, "errors": 50}, 1, False),
+    ({"processed": 0, "errors": 1}, 1, False),
+    ({"processed": 40, "errors": 1, "stopped": "a batch was not stored"}, 1, False),
+    ({"processed": 0, "errors": 0}, 0, False),  # nothing old enough
+    # a failed run is retried in 5 minutes, and that would ask ML for the whole listing again
+    ({"processed": 40, "errors": 0, "stopped": None, "rate_limited": True}, 0, True),
+    ({"processed": 0, "errors": 2, "stopped": None, "rate_limited": True}, 0, True),
+    ({"processed": 40, "errors": 1, "stopped": "a batch was not stored", "rate_limited": True}, 1, False),
 ])
-def test_the_exit_code_of_the_shipping_sweep(state, code, monkeypatch):
+def test_the_exit_code_of_the_shipping_sweep(state, code, warned, monkeypatch, capsys):
     answers = iter([(202, {}), (200, {"running": False, **state})])
     monkeypatch.setattr(sweep_shipping_costs, "http_get", lambda url: next(answers))
     monkeypatch.setattr(sweep_shipping_costs.time, "sleep", lambda s: None)
     monkeypatch.setattr("sys.argv", ["sweep_shipping_costs.py", "--limit", "100"])
     assert sweep_shipping_costs.main() == code
+    assert ("WARNING" in capsys.readouterr().out) == warned
 
 
 @pytest.mark.parametrize(("state", "code", "warned"), [

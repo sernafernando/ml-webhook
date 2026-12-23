@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Trigger /admin/sweep-shipping-costs and poll status until done. Cron-friendly."""
+"""Trigger /admin/sweep-shipping-costs and poll status until done. Cron-friendly.
+
+Exit codes: 0 done (a few MLAs may have no cost at ML), 1 it stopped early or at least half failed, 2 and 3 it did not
+start, 4 not done in --timeout-min.
+"""
 import argparse
 import json
 import os
@@ -20,7 +24,7 @@ def http_get(url, timeout=30):
 def main():
     ap = argparse.ArgumentParser(description="Trigger and watch the seller shipping-cost sweep.")
     ap.add_argument("--base", default=DEFAULT_BASE, help="ml-webhook base URL")
-    ap.add_argument("--limit", type=int, default=None, help="max MLAs to process")
+    ap.add_argument("--limit", type=int, default=None, help="max MLAs to quote, the oldest first")
     ap.add_argument("--dry-run", action="store_true", help="enumerate only, no UPSERT")
     ap.add_argument("--min-age-hours", type=int, default=0, help="skip MLAs fresher than N hours")
     ap.add_argument("--force", action="store_true", help="override the running-sweep lock")
@@ -70,7 +74,9 @@ def main():
         )
         if not state.get("running"):
             print(f"OK done: {state}")
-            return 0 if state.get("errors", 0) == 0 else 1
+            errors = state.get("errors") or 0
+            half_failed = errors > 0 and errors >= (state.get("processed") or 0)
+            return 1 if state.get("stopped") or half_failed else 0
     print("X timeout reached before sweep finished")
     return 4
 

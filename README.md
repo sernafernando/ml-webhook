@@ -58,6 +58,11 @@ bracket edge, update this variable and re-run the shipping-cost sweep.
 costs it quoted for one (billable weight, listing type, logistic type, mode) shape. Within that window a
 notification only re-quotes `list_cost` at the current sale price. The sweep always re-quotes everything.
 
+`sweep_shipping_costs.py` quotes the active publications without a cost first, then the oldest ones. With `--limit` it
+does one batch, so pricing-app's scheduler (`pricing-worker-jobs`) runs `--limit 100 --min-age-hours 72` every hour. It
+stops at ML's first 429. It also runs `backfill_promotions.py` and `sweep_pxq_tiers.py`; the exit code tells it whether
+the run was good.
+
 Deploying the bracket costs: (1) run `migrations/20261112_01_add_shipping_cost_brackets.sql`, (2) deploy,
 (3) run the shipping-cost sweep. Without step 1 every shipping-cost upsert fails. Rollback: previous
 app first, then `migrations/down/20261112_01_add_shipping_cost_brackets.sql`.

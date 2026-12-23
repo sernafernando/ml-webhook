@@ -1,0 +1,219 @@
+"""What pricing-app's scheduler relies on: the shipping-cost sweep in small batches, and honest exit codes."""
+
+import json
+import socket
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+import sweep_shipping_costs
+
+try:
+    import app as app_module
+    import backfill_promotions
+except Exception as exc:  # pragma: no cover
+    app_module = backfill_promotions = None
+    pytestmark = pytest.mark.skip(reason=f"No se pudo importar app.py: {exc}")
+
+ITEM = json.loads((Path(__file__).parent / "fixtures/shipping_brackets_real.json").read_text())
+NOW = datetime(2026, 12, 23, tzinfo=timezone.utc)
+
+
+class _Resp:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = ""
+
+    def json(self):
+        return self._payload
+
+
+class _Conn:
+    """The dedicated connection of the sweep. `ages`: hours since each MLA's cost was stored."""
+
+    def __init__(self, ages):
+        self.ages = ages
+        self.rows = []
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        self.rows = []
+        if "FROM ml_seller_shipping_costs" in sql:
+            mlas, hours = params[-1], int(params[0])
+            self.rows = [(m, NOW - timedelta(hours=self.ages[m]), self.ages[m] < hours)
+                         for m in mlas if m in self.ages]
+
+    def fetchall(self):
+        return self.rows
+
+    def commit(self):
+        pass
+
+    rollback = close = commit
+
+
+@pytest.fixture
+def sweep(monkeypatch):
+    """Runs a sweep over `active` and returns the MLAs it quoted and the ones it stored."""
+
+    def run(active, ages, limit=None, min_age_hours=0, limited=(), flush_error=None):
+        quoted, stored = [], []
+
+        def quote(mla, *_a, **_k):
+            quoted.append(mla)
+            if mla in limited:
+                raise app_module.RateLimited(mla)
+            return {"seller_id": 1, "list_cost": 1, "currency_id": "ARS", "billable_weight": 1,
+                    "raw_payload": {}, "sale_price": 1, "cost_by_bracket": []}
+
+        def store(_cur, _sql, rows, **_k):
+            if flush_error:
+                raise flush_error
+            stored.extend(row[0] for row in rows)
+
+        @contextmanager
+        def seller():
+            class Cur:
+                def execute(self, *a):
+                    pass
+
+                def fetchone(self):
+                    return (1,)
+            yield Cur()
+
+        monkeypatch.setenv("DATABASE_ADMIN_URL", "postgresql://fake")
+        monkeypatch.setattr(app_module, "db_cursor", seller)
+        monkeypatch.setattr(app_module, "get_token", lambda: "T")
+        monkeypatch.setattr(app_module.psycopg2, "connect", lambda *a, **k: _Conn(ages))
+        monkeypatch.setattr(app_module, "ml_api_get",
+                            lambda url, **k: _Resp(200, {"results": list(active), "scroll_id": None}))
+        monkeypatch.setattr(app_module, "_items_for_shipping", lambda mlas, headers: {})
+        monkeypatch.setattr(app_module, "_quote_seller_shipping", quote)
+        monkeypatch.setattr(app_module, "execute_values", store)
+        app_module._sweep_state.update(processed=0, skipped=0, errors=0, running=True, stopped=None)
+        app_module._sweep_seller_shipping_costs(limit, False, min_age_hours)
+        return quoted, stored
+
+    return run
+
+
+def test_a_batch_takes_the_oldest_first_and_the_ones_never_stored_before_them(sweep):
+    ages = {"A": 100, "B": 300, "C": 5, "D": 200}
+    quoted, stored = sweep(["A", "B", "C", "D", "NEW"], ages, limit=3, min_age_hours=72)
+    assert quoted == stored == ["NEW", "B", "D"]
+    assert app_module._sweep_state["skipped"] == 1  # C
+
+
+def test_the_limit_never_repeats_the_first_ones_of_the_list(sweep):
+    """It used to cut ML's list before looking at the ages: every batch was the same first ones."""
+    assert sweep(["A", "B", "C"], {"A": 1, "B": 1, "C": 90}, limit=1, min_age_hours=72)[0] == ["C"]
+
+
+def test_without_a_limit_it_does_every_one(sweep):
+    assert sorted(sweep(["A", "B", "C"], {"A": 1}, limit=None)[1]) == ["A", "B", "C"]
+
+
+def test_it_stops_when_ml_says_too_many_requests_and_keeps_what_it_had(sweep):
+    quoted, stored = sweep(["A", "B", "C"], {"A": 90, "B": 80, "C": 70}, limited=["B"])
+    assert (quoted, stored) == (["A", "B"], ["A"])
+    assert "429" in app_module._sweep_state["stopped"]
+
+
+def test_a_batch_that_is_not_stored_is_told(sweep):
+    sweep(["A"], {}, flush_error=RuntimeError("db"))
+    assert app_module._sweep_state["stopped"]
+
+
+@pytest.mark.parametrize("limited", ["/shipping_options/free", "/sale_price"])
+def test_a_429_of_ml_ends_the_quote_of_a_sweep_and_not_the_one_of_a_webhook(limited, monkeypatch):
+    """With the sale price missing, the list price would be stored as if it were the current one."""
+    item = ITEM["MLA1173065146"]["item"]
+    body = {"coverage": {"all_country": {"list_cost": 1, "currency_id": "ARS", "billable_weight": 1}}, "amount": 5}
+    monkeypatch.setattr(app_module, "ml_api_get",
+                        lambda url, **k: _Resp(429 if url.endswith(limited) else 200, body))
+    with pytest.raises(app_module.RateLimited):
+        app_module._quote_seller_shipping("MLA1", item, {}, stop_on_429=True)
+    app_module._quote_seller_shipping("MLA1", item, {})
+
+
+@pytest.mark.parametrize(("state", "code"), [
+    ({"processed": 100, "errors": 0, "stopped": None}, 0),
+    ({"processed": 97, "errors": 3, "stopped": None}, 0),  # a few publications ML has no cost for
+    ({"processed": 50, "errors": 50}, 1),
+    ({"processed": 0, "errors": 1}, 1),
+    ({"processed": 40, "errors": 1, "stopped": "429"}, 1),
+    ({"processed": 0, "errors": 0}, 0),  # nothing old enough
+])
+def test_the_exit_code_of_the_shipping_sweep(state, code, monkeypatch):
+    answers = iter([(202, {}), (200, {"running": False, **state})])
+    monkeypatch.setattr(sweep_shipping_costs, "http_get", lambda url: next(answers))
+    monkeypatch.setattr(sweep_shipping_costs.time, "sleep", lambda s: None)
+    monkeypatch.setattr("sys.argv", ["sweep_shipping_costs.py", "--limit", "100"])
+    assert sweep_shipping_costs.main() == code
+
+
+@pytest.fixture
+def promotions(monkeypatch):
+    """Two promotions of the seller; `answer(resource, params)` is ML."""
+
+    def use(answer, seller=1):
+        @contextmanager
+        def cursor():
+            class Cur:
+                rowcount = 0
+
+                def execute(self, *a):
+                    pass
+
+                def fetchone(self):
+                    return (NOW,)
+            yield Cur()
+
+        monkeypatch.setattr(backfill_promotions, "db_cursor", cursor)
+        monkeypatch.setattr(backfill_promotions, "_promos_seller_id", lambda: seller)
+        monkeypatch.setattr(backfill_promotions, "_persist_promotions", lambda d: None)
+        monkeypatch.setattr(backfill_promotions, "_persist_promo_items", lambda *a: None)
+        monkeypatch.setattr(backfill_promotions, "_promos_api_get", answer)
+
+    return use
+
+
+def _ml(list_status=200, broken=()):
+    def answer(resource, params):
+        if "/users/" in resource:
+            promos = [{"id": f"P{n}", "type": "DEAL"} for n in range(4)]
+            return _Resp(list_status, {"results": promos, "paging": {"total": 4}})
+        return _Resp(500 if resource.split("/")[3] in broken else 200, {"results": []})
+    return answer
+
+
+@pytest.mark.parametrize(("ml", "seller", "code"), [
+    (_ml(), 1, 0),
+    (_ml(broken=["P1"]), 1, 0),  # the next run does it
+    (_ml(broken=["P1", "P2"]), 1, 1),
+    (_ml(list_status=401), 1, 1),
+    (_ml(), None, 1),
+])
+def test_the_exit_code_of_the_promotions_backfill(ml, seller, code, promotions):
+    promotions(ml, seller)
+    assert backfill_promotions.main() == code
+
+
+def test_two_backfills_never_run_at_once(promotions):
+    calls = []
+    promotions(lambda *a: calls.append(a))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as other:
+        other.bind(backfill_promotions.LOCK_NAME)
+        assert backfill_promotions.main() == 75
+    assert calls == []

@@ -107,6 +107,7 @@ _sweep_state = {
     "dry_run": False,
     "limit": None,
     "min_age_hours": 0,
+    "stopped": None,  # why it ended before the last MLA
 }
 _sweep_lock = threading.Lock()
 
@@ -997,10 +998,16 @@ SHIPPING_COST_UPSERT_SQL = """
 SHIPPING_COST_ROW_TEMPLATE = "(%s, %s, %s, TRUE, %s, %s, %s, %s, %s, %s, %s, %s, NOW())"
 
 
-def _item_sale_price(mla_id, item_data, headers):
+class RateLimited(Exception):
+    """ML answered 429 after the retries of `ml_api_get`."""
+
+
+def _item_sale_price(mla_id, item_data, headers, stop_on_429=False):
     """The price the item sells at now (promo price when one is active); item.price when ML does not say."""
     res = ml_api_get(f"https://api.mercadolibre.com/items/{mla_id}/sale_price", headers=headers,
                      params={"context": "channel_marketplace"})
+    if stop_on_429 and res.status_code == 429:
+        raise RateLimited(mla_id)
     if res.status_code == 200:
         amount = (res.json() or {}).get("amount")
         if isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount > 0:
@@ -1010,7 +1017,7 @@ def _item_sale_price(mla_id, item_data, headers):
     return float(price) if isinstance(price, (int, float)) and not isinstance(price, bool) else None
 
 
-def _quote_seller_shipping(mla_id, item_data, headers, memo=None):
+def _quote_seller_shipping(mla_id, item_data, headers, memo=None, stop_on_429=False):
     """The seller's shipping cost for this MLA in every price bracket, and at its current sale price.
 
     Each bracket is quoted with item_id + item_price=<floor> (floor 0 as price 1), so ML keeps the
@@ -1019,6 +1026,7 @@ def _quote_seller_shipping(mla_id, item_data, headers, memo=None):
     a previous MLA with the same seller, billable weight, listing type, logistic type and shipping mode
     (never for an MLA whose listing type is unknown).
     Returns None when any quote fails: a partial bracket list would misprice the missing ones.
+    `stop_on_429` (the sweep): a 429 raises `RateLimited` instead.
     """
     item_data = item_data or {}
     seller_id = item_data.get("seller_id")
@@ -1032,6 +1040,8 @@ def _quote_seller_shipping(mla_id, item_data, headers, memo=None):
         res = ml_api_get(url, headers=headers, params=params)
         if res.status_code != 200:
             if res.status_code == 429:
+                if stop_on_429:
+                    raise RateLimited(mla_id)
                 print(f"⚠️ shipping_cost {mla_id}: rate limited by ML (429) item_price={params['item_price']}, skip")
             else:
                 print(f"⚠️ shipping_cost {mla_id}: status={res.status_code} item_price={params['item_price']}, skip")
@@ -1070,7 +1080,7 @@ def _quote_seller_shipping(mla_id, item_data, headers, memo=None):
         {"min_price": floor, "list_cost": ((cached[floor].get("coverage") or {}).get("all_country") or {}).get("list_cost")}
         for floor in floors
     ]
-    sale_price = _item_sale_price(mla_id, item_data, headers)
+    sale_price = _item_sale_price(mla_id, item_data, headers, stop_on_429)
     current_floor = max((f for f in floors if sale_price is not None and f <= sale_price), default=floors[-1])
     current_body = cached[current_floor]
     return {
@@ -1132,12 +1142,26 @@ def _upsert_seller_shipping_cost(mla_id, item_data, source):
 
 
 
+def _stored_shipping_costs(cur, mlas, min_age_hours):
+    """One query for ALL MLAs: (the ones stored less than `min_age_hours` ago, when each cost was stored)."""
+    cur.execute(
+        "SELECT mla_id, fetched_at, fetched_at > NOW() - (%s || ' hours')::interval "
+        "FROM ml_seller_shipping_costs WHERE mla_id = ANY(%s) AND fetched_at IS NOT NULL",
+        (min_age_hours, mlas),
+    )
+    rows = cur.fetchall()
+    return {mla for mla, _, fresh in rows if fresh}, {mla: fetched_at for mla, fetched_at, _ in rows}
+
+
 def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
     """Background worker for /admin/sweep-shipping-costs.
 
     Uses a DEDICATED psycopg2 connection (DATABASE_ADMIN_URL) to bypass the app pool,
     plus batched queries (single skip-check, single cache read, execute_values UPSERTs)
     so the sweep has near-zero impact on pricing-app / webhook workloads.
+
+    The MLAs without a cost go first, then the oldest ones; `limit` is how many it quotes, so small batches along the
+    day go through all of them. It stops at ML's first 429 and leaves those calls to the rest of the app.
     """
     import builtins, functools, sys
     print = functools.partial(builtins.print, file=sys.stderr, flush=True)
@@ -1176,6 +1200,7 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
             if res.status_code != 200:
                 print(f"❌ sweep: enumeración status={res.status_code}, abort")
                 _sweep_state["errors"] += 1
+                _sweep_state["stopped"] = f"enumeration answered {res.status_code}"
                 return
             data_page = res.json()
             page = data_page.get("results") or []
@@ -1186,29 +1211,23 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
             scroll_id = data_page.get("scroll_id")
             if not page or not scroll_id:
                 break
-            if limit and len(all_mlas) >= limit:
-                all_mlas = all_mlas[:limit]
-                break
 
         _sweep_state["total_enumerated"] = len(all_mlas)
         print(f"🔍 sweep: {len(all_mlas)} MLAs activos a procesar (dry_run={dry_run}, min_age_hours={min_age_hours})")
 
-        # batch skip-check: one query for ALL MLAs
-        fresh_set = set()
-        if min_age_hours > 0 and all_mlas:
+        fresh_set, stored_at = set(), {}
+        if all_mlas:
             with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT mla_id FROM ml_seller_shipping_costs "
-                    "WHERE mla_id = ANY(%s) "
-                    "AND fetched_at > NOW() - (%s || ' hours')::interval",
-                    (all_mlas, min_age_hours),
-                )
-                fresh_set = {r[0] for r in cur.fetchall()}
+                fresh_set, stored_at = _stored_shipping_costs(cur, all_mlas, min_age_hours)
             conn.commit()
             _sweep_state["skipped"] = len(fresh_set)
             print(f"🔍 sweep: {len(fresh_set)} MLAs fresh < {min_age_hours}h, skip")
 
-        to_process = [m for m in all_mlas if m not in fresh_set]
+        never_stored = [m for m in all_mlas if m not in stored_at]
+        oldest_first = sorted((m for m in all_mlas if m in stored_at and m not in fresh_set), key=stored_at.get)
+        to_process = never_stored + oldest_first
+        if limit:
+            to_process = to_process[:limit]
 
         if dry_run:
             _sweep_state["processed"] = len(to_process)
@@ -1274,7 +1293,7 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
             try:
                 item = items.get(mla_id) or {"seller_id": seller_id, "shipping": {"logistic_type": cached_logistic}}
                 item.setdefault("seller_id", seller_id)
-                quote = _quote_seller_shipping(mla_id, item, headers, memo=memo)
+                quote = _quote_seller_shipping(mla_id, item, headers, memo=memo, stop_on_429=True)
                 if quote is None:
                     _sweep_state["errors"] += 1
                     continue
@@ -1290,9 +1309,15 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
                         _flush()
                     except Exception:
                         _sweep_state["errors"] += 1
+                        _sweep_state["stopped"] = "a batch was not stored"
                         print(f"❌ sweep: aborting after flush failure. processed={_sweep_state['processed']}/{len(to_process)}")
                         return
                     print(f"🔍 sweep: batch flushed, processed={_sweep_state['processed']}/{len(to_process)}")
+            except RateLimited:
+                print(f"⚠️ sweep: 429 de ML en {mla_id}, corto acá. processed={_sweep_state['processed']}/{len(to_process)}")
+                _sweep_state["errors"] += 1
+                _sweep_state["stopped"] = "ML answered 429"
+                break
             except Exception as e:
                 print(f"⚠️ shipping_cost {mla_id}: error {e}")
                 _sweep_state["errors"] += 1
@@ -1301,10 +1326,12 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
             _flush()
         except Exception:
             _sweep_state["errors"] += 1
+            _sweep_state["stopped"] = "a batch was not stored"
         print(f"✅ sweep done: processed={_sweep_state['processed']} skipped={_sweep_state['skipped']} errors={_sweep_state['errors']} total={_sweep_state['total_enumerated']}")
     except Exception as e:
         print(f"❌ sweep crash: {e}")
         _sweep_state["errors"] += 1
+        _sweep_state["stopped"] = f"crash: {type(e).__name__}"
         try:
             if conn is not None:
                 conn.rollback()
@@ -5585,6 +5612,7 @@ def admin_sweep_shipping_costs():
             "dry_run": dry_run,
             "limit": limit,
             "min_age_hours": min_age_hours,
+            "stopped": None,
         })
 
         # El thread se crea y arranca DENTRO del lock. Cuando estaba afuera, el

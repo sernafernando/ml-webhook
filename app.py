@@ -1174,6 +1174,7 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
         if not row or row[0] is None:
             print("❌ sweep: ml_tokens.user_id ausente")
             _sweep_state["errors"] += 1
+            _sweep_state["stopped"] = "no seller id"
             return
         seller_id = row[0]
 
@@ -5663,6 +5664,7 @@ _pxq_sweep_state = {
     "dry_run": False,
     "limit": None,
     "min_age_hours": 0,
+    "stopped": None,  # why it ended before the last MLA
 }
 _pxq_sweep_lock = threading.Lock()
 
@@ -5788,6 +5790,7 @@ def _sweep_pxq_tiers(limit, dry_run, min_age_hours):
         if not row or row[0] is None:
             log("❌ pxq sweep: ml_tokens.user_id ausente")
             _pxq_sweep_state["errors"] += 1
+            _pxq_sweep_state["stopped"] = "no seller id"
             return
         seller_id = row[0]
 
@@ -5799,6 +5802,7 @@ def _sweep_pxq_tiers(limit, dry_run, min_age_hours):
         all_mlas = _enumerate_active_mlas(seller_id, headers, limit, log)
         if all_mlas is None:
             _pxq_sweep_state["errors"] += 1
+            _pxq_sweep_state["stopped"] = "the enumeration failed"
             return
 
         _pxq_sweep_state["total_enumerated"] = len(all_mlas)
@@ -5840,12 +5844,14 @@ def _sweep_pxq_tiers(limit, dry_run, min_age_hours):
             if len(batch) >= PXQ_SWEEP_BATCH:
                 if not _flush_pxq_batch(conn, batch, log):
                     _pxq_sweep_state["errors"] += 1
+                    _pxq_sweep_state["stopped"] = "a batch was not stored"
                     log("❌ pxq sweep: abort tras fallo de flush")
                     return
                 batch = []
 
         if batch and not _flush_pxq_batch(conn, batch, log):
             _pxq_sweep_state["errors"] += 1
+            _pxq_sweep_state["stopped"] = "a batch was not stored"
             return
 
         log(f"✅ pxq sweep done: processed={_pxq_sweep_state['processed']} "
@@ -5854,6 +5860,7 @@ def _sweep_pxq_tiers(limit, dry_run, min_age_hours):
     except Exception as e:
         log(f"❌ pxq sweep: {e}")
         _pxq_sweep_state["errors"] += 1
+        _pxq_sweep_state["stopped"] = f"crash: {type(e).__name__}"
     finally:
         if conn is not None:
             try:
@@ -5899,6 +5906,7 @@ def admin_sweep_pxq_tiers():
             "dry_run": dry_run,
             "limit": limit,
             "min_age_hours": min_age_hours,
+            "stopped": None,
         })
         # El thread arranca DENTRO del lock: afuera, dos requests concurrentes
         # pasaban el guard de "ya esta corriendo" y arrancaban dos sweeps.

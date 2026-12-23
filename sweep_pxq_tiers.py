@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Trigger /admin/sweep-pxq-tiers and poll status until done. Cron-friendly.
 
-Clone of sweep_shipping_costs.py — same flags, same polling, same exit codes.
+Clone of sweep_shipping_costs.py — same flags, same polling.
 Only stdlib: no venv, no requirements, nothing to activate from cron.
+
+Exit codes: 0 done (a few MLAs that failed are a warning), 1 it stopped early, there was nothing to read or more than
+`MAX_ERROR_SHARE` failed, 2 and 3 it did not start, 4 not done in --timeout-min.
 """
 import argparse
 import json
@@ -19,6 +22,18 @@ def http_get(url, timeout=30):
     req = Request(url, headers={"User-Agent": "sweep-pxq-tiers/1.0"})
     with urlopen(req, timeout=timeout) as r:
         return r.status, json.loads(r.read().decode("utf-8"))
+
+
+MAX_ERROR_SHARE = 0.05  # on a normal night 0 to 5 of about 8,500 fail
+
+
+def exit_code(state):
+    errors, processed = state.get("errors") or 0, state.get("processed") or 0
+    if state.get("stopped") or not state.get("total_enumerated") or errors > (processed + errors) * MAX_ERROR_SHARE:
+        return 1
+    if errors:
+        print(f"WARNING: {errors} of {processed + errors} MLAs were not read; the next sweep reads them")
+    return 0
 
 
 def main():
@@ -75,7 +90,7 @@ def main():
         )
         if not state.get("running"):
             print(f"OK done: {state}")
-            return 0 if state.get("errors", 0) == 0 else 1
+            return exit_code(state)
     print("X timeout reached before sweep finished")
     return 4
 

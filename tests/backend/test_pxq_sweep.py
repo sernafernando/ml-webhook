@@ -147,7 +147,7 @@ def _prepare(monkeypatch, mlas, tiers_by_mla, fresh=()):
     monkeypatch.setattr(app_module, "db_cursor", lambda: _Ctx())
     app_module._pxq_sweep_state.update({
         "processed": 0, "skipped": 0, "errors": 0, "with_tiers": 0,
-        "total_enumerated": 0, "running": True,
+        "total_enumerated": 0, "running": True, "stopped": None,
     })
     return conn, inserted
 
@@ -216,6 +216,22 @@ def test_sweep_aborta_si_la_enumeracion_falla(monkeypatch):
 
     assert app_module._pxq_sweep_state["errors"] == 1
     assert inserted == []
+
+
+@pytest.mark.parametrize("roto", ["enumeracion", "guardado", "excepcion"])
+def test_sweep_que_corta_antes_del_final_dice_por_que(monkeypatch, roto):
+    """Un solo error entre miles no distingue "fallo una" de "se corto": para eso esta `stopped`."""
+    _prepare(monkeypatch, ["MLA1"], {"MLA1": ([], None)})
+    if roto == "enumeracion":
+        monkeypatch.setattr(app_module, "_enumerate_active_mlas", lambda *a, **k: None)
+    elif roto == "guardado":
+        monkeypatch.setattr(app_module, "_flush_pxq_batch", lambda *a, **k: False)
+    else:
+        monkeypatch.setattr(app_module, "_pxq_tiers_for_item", lambda mla: 1 / 0)
+
+    app_module._sweep_pxq_tiers(None, False, 0)
+
+    assert app_module._pxq_sweep_state["stopped"]
 
 
 # -------------------- ruta admin --------------------

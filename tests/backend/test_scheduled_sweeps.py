@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import sweep_pxq_tiers
 import sweep_shipping_costs
 
 try:
@@ -161,6 +162,25 @@ def test_the_exit_code_of_the_shipping_sweep(state, code, monkeypatch):
     monkeypatch.setattr(sweep_shipping_costs.time, "sleep", lambda s: None)
     monkeypatch.setattr("sys.argv", ["sweep_shipping_costs.py", "--limit", "100"])
     assert sweep_shipping_costs.main() == code
+
+
+@pytest.mark.parametrize(("state", "code", "warned"), [
+    ({"processed": 8500, "errors": 0, "total_enumerated": 8500}, 0, False),
+    ({"processed": 8495, "errors": 5, "total_enumerated": 8500}, 0, True),  # 19 of 45 nights had 1 to 5
+    ({"processed": 95, "errors": 5, "total_enumerated": 100}, 0, True),
+    ({"processed": 94, "errors": 6, "total_enumerated": 100}, 1, False),
+    ({"processed": 0, "errors": 1, "total_enumerated": 0}, 1, False),
+    ({"processed": 0, "errors": 0, "total_enumerated": 0}, 1, False),  # ML gave no publication at all
+    ({"processed": 0, "errors": 0, "skipped": 100, "total_enumerated": 100}, 0, False),  # all of them recent
+    ({"processed": 8000, "errors": 1, "total_enumerated": 8500, "stopped": "a batch was not stored"}, 1, False),
+])
+def test_the_exit_code_of_the_pxq_sweep(state, code, warned, monkeypatch, capsys):
+    answers = iter([(202, {}), (200, {"running": False, **state})])
+    monkeypatch.setattr(sweep_pxq_tiers, "http_get", lambda url: next(answers))
+    monkeypatch.setattr(sweep_pxq_tiers.time, "sleep", lambda s: None)
+    monkeypatch.setattr("sys.argv", ["sweep_pxq_tiers.py", "--min-age-hours", "20"])
+    assert sweep_pxq_tiers.main() == code
+    assert ("WARNING" in capsys.readouterr().out) == warned
 
 
 @pytest.fixture

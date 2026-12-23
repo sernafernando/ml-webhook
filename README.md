@@ -59,7 +59,7 @@ costs it quoted for one (billable weight, listing type, logistic type, mode) sha
 notification only re-quotes `list_cost` at the current sale price. The sweep always re-quotes everything.
 
 `sweep_shipping_costs.py` quotes the active publications without a cost first, then the oldest ones. With `--limit` it
-does one batch, so pricing-app's scheduler (`pricing-worker-jobs`) runs `--limit 100 --min-age-hours 72` every hour. It
+does one batch, and with `--min-age-hours` a publication that failed waits a day, so pricing-app's scheduler (`pricing-worker-jobs`) runs `--limit 100 --min-age-hours 72` every hour. It
 stops at ML's first 429. It also runs `backfill_promotions.py` and `sweep_pxq_tiers.py`; the exit code tells it whether
 the run was good.
 

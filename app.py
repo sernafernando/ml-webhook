@@ -1142,6 +1142,10 @@ def _upsert_seller_shipping_cost(mla_id, item_data, source):
 
 
 
+SHIPPING_RETRY_HOURS = 24
+_shipping_failed_at = {}  # MLA -> when its cost could not be read; only in memory: a restart tries them again
+
+
 def _stored_shipping_costs(cur, mlas, min_age_hours):
     """One query for ALL MLAs: (the ones stored less than `min_age_hours` ago, when each cost was stored)."""
     cur.execute(
@@ -1161,7 +1165,8 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
     so the sweep has near-zero impact on pricing-app / webhook workloads.
 
     The MLAs without a cost go first, then the oldest ones; `limit` is how many it quotes, so small batches along the
-    day go through all of them. It stops at ML's first 429 and leaves those calls to the rest of the app.
+    day go through all of them. One that failed waits `SHIPPING_RETRY_HOURS`. It stops at ML's first 429 and leaves
+    those calls to the rest of the app.
     """
     import builtins, functools, sys
     print = functools.partial(builtins.print, file=sys.stderr, flush=True)
@@ -1224,7 +1229,13 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
             _sweep_state["skipped"] = len(fresh_set)
             print(f"🔍 sweep: {len(fresh_set)} MLAs fresh < {min_age_hours}h, skip")
 
-        never_stored = [m for m in all_mlas if m not in stored_at]
+        # Nothing is stored for the ones ML has no cost for: without this they would be first in every batch.
+        retry_after = time.time() - min(min_age_hours, SHIPPING_RETRY_HOURS) * 3600
+        failed = {m for m in all_mlas if _shipping_failed_at.get(m, 0) > retry_after} - fresh_set
+        fresh_set |= failed
+        _sweep_state["skipped"] = len(fresh_set)
+
+        never_stored = [m for m in all_mlas if m not in stored_at and m not in failed]
         oldest_first = sorted((m for m in all_mlas if m in stored_at and m not in fresh_set), key=stored_at.get)
         to_process = never_stored + oldest_first
         if limit:
@@ -1296,8 +1307,10 @@ def _sweep_seller_shipping_costs(limit, dry_run, min_age_hours):
                 item.setdefault("seller_id", seller_id)
                 quote = _quote_seller_shipping(mla_id, item, headers, memo=memo, stop_on_429=True)
                 if quote is None:
+                    _shipping_failed_at[mla_id] = time.time()
                     _sweep_state["errors"] += 1
                     continue
+                _shipping_failed_at.pop(mla_id, None)
                 shipping = item.get("shipping") or {}
                 fs = shipping.get("free_shipping")
                 buffer.append(_shipping_cost_row(

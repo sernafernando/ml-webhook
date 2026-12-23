@@ -68,13 +68,15 @@ class _Conn:
 def sweep(monkeypatch):
     """Runs a sweep over `active` and returns the MLAs it quoted and the ones it stored."""
 
-    def run(active, ages, limit=None, min_age_hours=0, limited=(), flush_error=None):
+    def run(active, ages, limit=None, min_age_hours=0, limited=(), no_cost=(), flush_error=None):
         quoted, stored = [], []
 
-        def quote(mla, *_a, **_k):
+        def quote(mla, *_a, stop_on_429=False, **_k):
             quoted.append(mla)
-            if mla in limited:
+            if mla in limited and stop_on_429:
                 raise app_module.RateLimited(mla)
+            if mla in limited or mla in no_cost:
+                return None
             return {"seller_id": 1, "list_cost": 1, "currency_id": "ARS", "billable_weight": 1,
                     "raw_payload": {}, "sale_price": 1, "cost_by_bracket": []}
 
@@ -106,7 +108,9 @@ def sweep(monkeypatch):
         app_module._sweep_seller_shipping_costs(limit, False, min_age_hours)
         return quoted, stored
 
-    return run
+    app_module._shipping_failed_at.clear()
+    yield run
+    app_module._shipping_failed_at.clear()
 
 
 def test_a_batch_takes_the_oldest_first_and_the_ones_never_stored_before_them(sweep):
@@ -119,6 +123,25 @@ def test_a_batch_takes_the_oldest_first_and_the_ones_never_stored_before_them(sw
 def test_the_limit_never_repeats_the_first_ones_of_the_list(sweep):
     """It used to cut ML's list before looking at the ages: every batch was the same first ones."""
     assert sweep(["A", "B", "C"], {"A": 1, "B": 1, "C": 90}, limit=1, min_age_hours=72)[0] == ["C"]
+
+
+def test_the_ones_ml_has_no_cost_for_leave_their_place_to_the_next_ones(sweep):
+    """Never stored, they would be first in every batch, and with enough of them no other cost would be read."""
+    batch = {"limit": 2, "min_age_hours": 72, "no_cost": ["BAD1", "BAD2"]}
+    active, ages = ["BAD1", "BAD2", "C", "D"], {"C": 100, "D": 90}
+    assert sweep(active, ages, **batch) == (["BAD1", "BAD2"], [])
+    assert sweep(active, ages, **batch) == (["C", "D"], ["C", "D"])
+    assert app_module._sweep_state["skipped"] == 2
+
+    for mla in ("BAD1", "BAD2"):
+        app_module._shipping_failed_at[mla] -= app_module.SHIPPING_RETRY_HOURS * 3600 + 1
+    assert sweep(active, ages, **batch)[0] == ["BAD1", "BAD2"]  # a day later it tries again
+
+
+def test_a_full_sweep_by_hand_also_reads_the_ones_that_failed(sweep):
+    sweep(["BAD"], {}, no_cost=["BAD"])
+    assert sweep(["BAD"], {}) == (["BAD"], ["BAD"])
+    assert "BAD" not in app_module._shipping_failed_at
 
 
 def test_without_a_limit_it_does_every_one(sweep):
@@ -136,8 +159,8 @@ def test_a_batch_that_is_not_stored_is_told(sweep):
     assert app_module._sweep_state["stopped"]
 
 
-@pytest.mark.parametrize("limited", ["/shipping_options/free", "/sale_price"])
-def test_a_429_of_ml_ends_the_quote_of_a_sweep_and_not_the_one_of_a_webhook(limited, monkeypatch):
+@pytest.mark.parametrize(("limited", "webhook_price"), [("/shipping_options/free", None), ("/sale_price", "item")])
+def test_a_429_of_ml_ends_the_quote_of_a_sweep_and_not_the_one_of_a_webhook(limited, webhook_price, monkeypatch):
     """With the sale price missing, the list price would be stored as if it were the current one."""
     item = ITEM["MLA1173065146"]["item"]
     body = {"coverage": {"all_country": {"list_cost": 1, "currency_id": "ARS", "billable_weight": 1}}, "amount": 5}
@@ -145,7 +168,8 @@ def test_a_429_of_ml_ends_the_quote_of_a_sweep_and_not_the_one_of_a_webhook(limi
                         lambda url, **k: _Resp(429 if url.endswith(limited) else 200, body))
     with pytest.raises(app_module.RateLimited):
         app_module._quote_seller_shipping("MLA1", item, {}, stop_on_429=True)
-    app_module._quote_seller_shipping("MLA1", item, {})
+    quote = app_module._quote_seller_shipping("MLA1", item, {})
+    assert (quote and quote["sale_price"]) == (webhook_price and item["price"])
 
 
 @pytest.mark.parametrize(("state", "code"), [

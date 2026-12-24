@@ -19,12 +19,18 @@ Idempotente por PK (mla, promotion_id).
 Uso:
     python backfill_promotions.py
 
+Códigos de salida: 0 terminó, 1 no leyó la lista de promos o falló la mitad o más de ellas, 75 ya hay otra corrida
+en curso y esta no hizo nada.
+
 Nota: PRICE_DISCOUNT NO aparece en la lista de promos del vendedor (es por-ítem,
 sin promotion_id propio), así que NO se cubre acá ni se limpia — queda cubierto por
 la lectura en vivo del ítem (write-through) y los webhooks.
 """
 
 import os
+import socket
+import sys
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -38,6 +44,8 @@ from app import (
 )
 
 PAGE_LIMIT = 50
+EXIT_LOCKED = 75
+LOCK_NAME = "\0ml-webhook-backfill-promotions"  # an abstract Unix socket: the kernel frees it when the process ends
 
 
 def _db_now():
@@ -48,7 +56,8 @@ def _db_now():
 
 def _fetch_all_promos(seller_id):
     """Lista completa de promos del vendedor (pagina por offset).
-    De paso refresca ml_promotions."""
+    De paso refresca ml_promotions.
+    Devuelve (promos, completa): completa=False si ML cortó la lista."""
     promos = []
     offset = 0
     while True:
@@ -58,7 +67,7 @@ def _fetch_all_promos(seller_id):
         )
         if res.status_code != 200:
             print(f"❌ users list offset={offset} -> {res.status_code}: {res.text[:150]}")
-            break
+            return promos, False
         data = res.json()
         _persist_promotions(data)
         results = data.get("results") or []
@@ -67,7 +76,7 @@ def _fetch_all_promos(seller_id):
         offset += PAGE_LIMIT
         if offset >= total or not results:
             break
-    return promos
+    return promos, True
 
 
 def _backfill_promo(promo, vistos_keys):
@@ -140,14 +149,15 @@ def _finish_stale_started(done_promos, vistos_keys, run_start):
 
 
 def run_backfill():
+    """Devuelve True si la corrida sirvió."""
     seller_id = _promos_seller_id()
     if seller_id is None:
         print("❌ seller_id no disponible (ml_tokens.user_id fila id=1)")
-        return
+        return False
 
     run_start = _db_now()
     vistos_keys = set()
-    promos = _fetch_all_promos(seller_id)
+    promos, list_complete = _fetch_all_promos(seller_id)
     print(f"🔄 {len(promos)} promociones para backfill (seller {seller_id})")
 
     total_items = 0
@@ -164,7 +174,19 @@ def run_backfill():
         f"{finished} filas 'started' stale -> 'finished' "
         f"({len(done_promos)}/{len(promos)} promos backfilleadas enteras)"
     )
+    failed = len(promos) - len(done_promos)
+    return list_complete and not (failed and failed * 2 >= len(promos))
+
+
+def main():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as lock:
+        try:
+            lock.bind(LOCK_NAME)
+        except OSError:
+            print("Otra corrida del backfill sigue en curso; esta no corrió")
+            return EXIT_LOCKED
+        return 0 if run_backfill() else 1
 
 
 if __name__ == "__main__":
-    run_backfill()
+    sys.exit(main())

@@ -28,6 +28,11 @@ IDLE_SECONDS = 0.5
 # Any constant: `ml_activity` ids must become visible in order, or a reader with a cursor skips the late one.
 ACTIVITY_ORDER_LOCK = 7310425
 
+
+class AppDown(Exception):
+    """app.py is not running (a restart): it says nothing about the notice."""
+
+
 _news = threading.Event()
 _last_topic = None
 
@@ -60,15 +65,28 @@ def _resolve(topic, resource):
         res = requests.get(
             f"{APP_URL}/api/ml/activity/resolve", params={"topic": topic, "resource": resource}, timeout=RESOLVE_TIMEOUT
         )
+        if res.status_code == 400:  # not a notice app.py can look up: asking again changes nothing
+            return None, None
         if res.status_code != 200:
             return None
         body = res.json()
         return body["order_id"], body["pack_id"]
+    except requests.ConnectionError as error:
+        raise AppDown from error
     except (requests.RequestException, ValueError, KeyError):
         return None
 
 
 def _finish(job, order_id, pack_id):
+    """Writes the activity and takes the notice out of the queue; one whose order does not fit is kept without it."""
+    try:
+        _write(job, order_id, pack_id)
+    except psycopg2.DataError as error:
+        print(f"worker_notices: {job[2]} {job[3]!r} kept without its order: {error}", flush=True)
+        _write(job, None, None)
+
+
+def _write(job, order_id, pack_id):
     job_id, webhook_id, topic, resource, sent, _ = job
     with db_cursor() as cur:
         cur.execute("SELECT pg_advisory_xact_lock(%s)", (ACTIVITY_ORDER_LOCK,))
@@ -83,7 +101,7 @@ def _finish(job, order_id, pack_id):
 
 
 def process_one(needs_ml):
-    """Finishes one stored notice. False when there is none due."""
+    """Finishes one stored notice. False when there is none due, or app.py is down."""
     global _last_topic
     with db_cursor() as cur:
         job = _claim(cur, needs_ml)
@@ -96,7 +114,15 @@ def process_one(needs_ml):
     elif known is not None:
         link = known, None
     else:
-        link = _resolve(topic, resource)
+        try:
+            link = _resolve(topic, resource)
+        except AppDown:
+            with db_cursor() as cur:
+                cur.execute(
+                    "UPDATE ml_notice_queue SET attempts = attempts - 1, next_try_at = NOW() + interval '5 seconds' WHERE id = %s",
+                    (job_id,),
+                )
+            return False
         if link is None and attempts < MAX_ATTEMPTS:
             with db_cursor() as cur:
                 cur.execute(
@@ -104,11 +130,7 @@ def process_one(needs_ml):
                     (min(300, 5 * 2**attempts), job_id),
                 )
             return True
-    try:
-        _finish(job, *(link or (None, None)))
-    except psycopg2.DataError as error:
-        print(f"worker_notices: {topic} {resource!r} kept without its order: {error}", flush=True)
-        _finish(job, None, None)
+    _finish(job, *(link or (None, None)))
     _last_topic = topic
     _news.set()
     return True

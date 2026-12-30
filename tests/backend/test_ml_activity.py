@@ -145,7 +145,9 @@ class _Cursor:
     def execute(self, query, params=None):
         q = " ".join(query.split())
         if "INSERT INTO webhooks" in q:
-            self.rowcount = 1
+            self.rowcount = 0 if self.db.get("repetido") else 1
+        elif self.db.get("cola_rota") and "ml_notice_queue" in q:
+            raise RuntimeError("no queue")
         elif "INSERT INTO ml_notice_queue" in q:
             self.db["actividad"].append(params)
             self.rowcount = 1
@@ -191,6 +193,22 @@ def test_el_webhook_encola_la_actividad_de_un_topic_del_puente(entorno, monkeypa
 
     assert res.status_code == 200
     assert len(db["actividad"]) == 1
+
+
+def test_un_aviso_que_no_se_pudo_guardar_no_se_da_por_recibido(entorno):
+    """Con otra cosa que 200, ML lo manda de nuevo."""
+    client, db = entorno
+    db["cola_rota"] = True
+
+    assert client.post("/webhook", json=_evento("shipments", "/shipments/1")).status_code == 503
+
+
+def test_un_aviso_repetido_no_se_encola_otra_vez(entorno, monkeypatch):
+    client, db = entorno
+    db["repetido"] = True
+    monkeypatch.setattr(app_module, "_enqueue_preview_job", lambda resource: pytest.fail("ya estaba hecho"))
+
+    assert client.post("/webhook", json=_evento("shipments", "/shipments/1")).status_code == 200
 
 
 def test_un_topic_fuera_del_puente_no_registra_nada(entorno, monkeypatch):

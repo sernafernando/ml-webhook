@@ -1,5 +1,6 @@
 """The line of calls to Mercado Libre: who goes next, and how fast."""
 
+import socket
 import threading
 import time
 
@@ -69,3 +70,37 @@ def test_a_read_whose_client_hung_up_spends_no_turn():
 
     assert time.monotonic() - started < 0.5
     assert line.status()["dropped_client_gone"] == 1
+
+
+def test_whether_the_client_hung_up_is_read_from_its_socket():
+    app_module = pytest.importorskip("app")
+    ours, theirs = socket.socketpair()
+    with app_module.app.test_request_context(environ_overrides={"werkzeug.socket": ours}):
+        alive = app_module._client_still_there()
+
+    assert alive()
+    theirs.close()
+    assert not alive()
+    ours.close()
+    assert not alive()
+
+
+def test_many_open_connections_do_not_look_like_a_client_that_hung_up():
+    """select() refuses descriptors from 1024 on: under load every read would have been dropped."""
+    import fcntl
+    import resource
+
+    app_module = pytest.importorskip("app")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 1100:
+        pytest.skip("this machine allows too few open files")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1100), hard))
+    ours, theirs = socket.socketpair()
+    high = socket.socket(fileno=fcntl.fcntl(ours, fcntl.F_DUPFD, 1050))
+    try:
+        with app_module.app.test_request_context(environ_overrides={"werkzeug.socket": high}):
+            assert app_module._client_still_there()()
+    finally:
+        for sock in (ours, theirs, high):
+            sock.close()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

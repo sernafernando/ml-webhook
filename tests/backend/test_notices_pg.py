@@ -206,6 +206,30 @@ def test_an_order_that_does_not_fit_does_not_block_the_queue(pg, client, monkeyp
     assert _activity(pg)[0][2] is None
 
 
+def test_an_outage_of_app_uses_up_no_attempt(pg, client, monkeypatch):
+    def refused(*_args, **_kwargs):
+        raise worker_notices.requests.ConnectionError("refused")
+
+    monkeypatch.setattr(worker_notices.requests, "get", refused)
+    client.post("/webhook", json=_notice("shipments", "/shipments/1001"))
+
+    for _ in range(worker_notices.MAX_ATTEMPTS + 1):
+        _due_now(pg)
+        assert not worker_notices.process_one(needs_ml=True)  # False: the loop rests before the next one
+
+    assert _activity(pg) == []
+    assert pg("SELECT attempts, next_try_at > NOW() FROM ml_notice_queue") == [(0, True)]
+
+
+def test_a_notice_app_refuses_is_not_retried(pg, client, monkeypatch):
+    monkeypatch.setattr(worker_notices.requests, "get", lambda *a, **k: _Answer(400))
+    client.post("/webhook", json=_notice("shipments", None))
+
+    assert worker_notices.process_one(needs_ml=True)
+
+    assert [row[2] for row in _activity(pg)] == [None]
+
+
 def test_what_a_killed_program_had_in_hand_is_done_again_when_it_starts(pg, client, monkeypatch):
     client.post("/webhook", json=_notice("shipments", "/shipments/1001"))
     monkeypatch.setattr(worker_notices, "_resolve", lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
@@ -224,10 +248,11 @@ def test_close_pending_empties_the_queue_without_asking_ml(pg, client, monkeypat
     monkeypatch.setattr(worker_notices, "_resolve", _no_ml)
     client.post("/webhook", json=_notice("shipments", "/shipments/1001"))
     client.post("/webhook", json=_notice("orders_v2", "/orders/2000000000000001"))
+    client.post("/webhook", json=_notice("orders_v2", f"/orders/{10**30}"))  # does not fit in the column
 
-    assert worker_notices.close_pending() == 2
+    assert worker_notices.close_pending() == 3
 
-    assert [row[2] for row in _activity(pg)] == [None, 2000000000000001]
+    assert [row[2] for row in _activity(pg)] == [None, 2000000000000001, None]
     pg(_migration("down/20261230_01_add_ml_notice_queue.sql"))
 
 

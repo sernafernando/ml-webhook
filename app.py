@@ -155,9 +155,10 @@ def _client_still_there():
 
     def alive():
         try:
-            readable, _, _ = select.select([sock], [], [], 0)
-            return not readable or bool(sock.recv(1, socket.MSG_PEEK))
-        except (OSError, ValueError):
+            poll = select.poll()  # select() refuses descriptors from 1024 on
+            poll.register(sock, select.POLLIN)
+            return not poll.poll(0) or bool(sock.recv(1, socket.MSG_PEEK))
+        except (OSError, ValueError):  # ValueError: the socket is closed
             return False
 
     return alive

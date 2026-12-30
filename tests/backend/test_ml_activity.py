@@ -145,8 +145,10 @@ class _Cursor:
     def execute(self, query, params=None):
         q = " ".join(query.split())
         if "INSERT INTO webhooks" in q:
-            self.rowcount = 1
-        elif "INSERT INTO ml_activity" in q:
+            self.rowcount = 0 if self.db.get("repetido") else 1
+        elif self.db.get("cola_rota") and "ml_notice_queue" in q:
+            raise RuntimeError("no queue")
+        elif "INSERT INTO ml_notice_queue" in q:
             self.db["actividad"].append(params)
             self.rowcount = 1
         elif "FROM ml_activity" in q:
@@ -184,13 +186,29 @@ def _evento(topic, resource, _id="abc-1"):
             "attempts": 1}
 
 
-def test_el_webhook_registra_actividad_de_un_topic_del_puente(entorno, monkeypatch):
+def test_el_webhook_encola_la_actividad_de_un_topic_del_puente(entorno, monkeypatch):
     client, db = entorno
 
     res = client.post("/webhook", json=_evento("orders_v2", "/orders/2000018323050910"))
 
     assert res.status_code == 200
     assert len(db["actividad"]) == 1
+
+
+def test_un_aviso_que_no_se_pudo_guardar_no_se_da_por_recibido(entorno):
+    """Con otra cosa que 200, ML lo manda de nuevo."""
+    client, db = entorno
+    db["cola_rota"] = True
+
+    assert client.post("/webhook", json=_evento("shipments", "/shipments/1")).status_code == 503
+
+
+def test_un_aviso_repetido_no_se_encola_otra_vez(entorno, monkeypatch):
+    client, db = entorno
+    db["repetido"] = True
+    monkeypatch.setattr(app_module, "_enqueue_preview_job", lambda resource: pytest.fail("ya estaba hecho"))
+
+    assert client.post("/webhook", json=_evento("shipments", "/shipments/1")).status_code == 200
 
 
 def test_un_topic_fuera_del_puente_no_registra_nada(entorno, monkeypatch):
@@ -201,17 +219,6 @@ def test_un_topic_fuera_del_puente_no_registra_nada(entorno, monkeypatch):
 
     assert res.status_code == 200
     assert db["actividad"] == []
-
-
-def test_si_registrar_la_actividad_falla_el_webhook_igual_responde_200(entorno, monkeypatch):
-    """Perder una fila de actividad es recuperable; que ML reintente porque no
-    le contestamos 200 es peor, y tiene limite."""
-    client, db = entorno
-    monkeypatch.setattr(app_module, "registrar_actividad",
-                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db caida")))
-
-    assert client.post("/webhook",
-                       json=_evento("orders_v2", "/orders/1")).status_code == 200
 
 
 # =====================================================================
@@ -396,16 +403,6 @@ def test_los_topics_de_catalogo_no_disparan_el_ping(monkeypatch, topic):
                         lambda *a, **k: pytest.fail("No debe salir ninguna request"))
 
     app_module.notificar_actividad(topic)
-
-
-def test_el_ping_sale_al_registrar_actividad(entorno, monkeypatch):
-    avisados = []
-    monkeypatch.setattr(app_module, "notificar_actividad", lambda t: avisados.append(t))
-    client, _ = entorno
-
-    client.post("/webhook", json=_evento("orders_v2", "/orders/1"))
-
-    assert avisados == ["orders_v2"]
 
 
 # =====================================================================

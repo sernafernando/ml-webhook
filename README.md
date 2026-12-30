@@ -76,6 +76,28 @@ Si activás `WEBHOOK_PREVIEW_ASYNC=1`, levantá también el worker de previews:
 
     python worker_preview.py
 
+#### El programa de avisos (`worker_notices.py`)
+
+`/webhook` solo guarda el aviso (en `webhooks` y, si es de una venta, en la cola `ml_notice_queue`) y contesta. Quien
+busca la orden, escribe `ml_activity` y manda el ping es otro programa, que **tiene que estar siempre corriendo**:
+
+    python worker_notices.py
+
+Sin él los avisos se guardan pero no llegan a `GET /api/ml/activity`. No llama a Mercado Libre ni toca el token: se lo
+pide a `app.py` (`ML_WEBHOOK_LOCAL_URL`, por defecto `http://127.0.0.1:$PORT`), que atiende primero a quien está
+esperando una respuesta. Si se corta cualquiera de los dos, al volver sigue donde estaba. Si ML no puede contestar,
+reintenta unos 15 minutos y después deja el aviso sin su orden, para `backfill_activity_links.py`.
+
+`GET /api/ml/queue-status` dice cuántos avisos hay pendientes, hace cuánto espera el más viejo y cuánta fila hay hacia ML.
+
+Instalación: (1) `migrations/20261230_01_add_ml_notice_queue.sql`; (2) código nuevo y reiniciar `app.py`;
+(3) levantar `worker_notices.py` como servicio. Sin el paso 1, `/webhook` contesta 503 y no guarda nada.
+
+Vuelta atrás: (1) código anterior de `app.py` y reiniciarlo; (2) parar `worker_notices.py`;
+(3) `python worker_notices.py --close-pending`, que vacía la cola sin preguntarle a ML, y
+`python backfill_activity_links.py --aplicar` para completar las órdenes; (4) recién ahí
+`migrations/down/20261230_01_add_ml_notice_queue.sql`, que no borra la cola si quedó algo.
+
 ### 2.1 Tests backend (pytest)
 
 Bootstrap mínimo de testing:

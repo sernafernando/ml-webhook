@@ -14,8 +14,14 @@ from psycopg2.extras import Json, execute_values
 from zoneinfo import ZoneInfo
 from psycopg2 import pool
 from contextlib import contextmanager
+import select
+import socket
 import threading
 import re
+
+from flask import has_request_context
+
+from ml_line import ClientGone, MlLine
 
 load_dotenv()
 
@@ -51,14 +57,26 @@ def sse_notify(channel: str, data: dict = None):
     except Exception:
         pass  # Best-effort — never block the webhook
 
+# The pool closes what comes back above its minimum: with 2, a burst opened a new connection for almost every notice.
+# Only the server needs that; the workers and scripts that import this file keep 2.
 db_pool = pool.ThreadedConnectionPool(
-    2, 20,
+    10 if __name__ == "__main__" else 2, 20,
     dsn=os.getenv("DATABASE_URL")
 )
 
+# getconn() fails at once when the 20 are taken: a burst waits here instead of losing a notice.
+_db_slots = threading.BoundedSemaphore(20)
+
+
 @contextmanager
 def db_cursor():
-    conn = db_pool.getconn()
+    if not _db_slots.acquire(timeout=10):
+        raise RuntimeError("no free database connection in 10 s")
+    try:
+        conn = db_pool.getconn()
+    except Exception:
+        _db_slots.release()
+        raise
     try:
         with conn.cursor() as cur:
             yield cur
@@ -67,7 +85,10 @@ def db_cursor():
         conn.rollback()
         raise
     finally:
-        db_pool.putconn(conn)
+        try:
+            db_pool.putconn(conn)
+        finally:
+            _db_slots.release()
 
 app = Flask(__name__)
 
@@ -123,23 +144,37 @@ FAVICON_DIR = "https://ml-webhook.gaussonline.com.ar/assets/white-g-BfxDaKwI.png
 # sobre catalogos grandes es lento, pero lento no es infinito.
 ML_HTTP_TIMEOUT = (5, 30)
 
-_ml_api_lock = threading.Lock()
-_ml_api_min_interval = 0.15  # mínimo 150ms entre requests (~6.6 req/s)
-_ml_api_last_call = 0.0
+_ml_line = MlLine(interval=0.15)  # one call every 150 ms at most (~6.6 per second), as always
+
+
+def _client_still_there():
+    """Whether whoever asked is still connected (Pricing gives up after 10 s)."""
+    sock = request.environ.get("werkzeug.socket")
+    if sock is None:
+        return lambda: True
+
+    def alive():
+        try:
+            readable, _, _ = select.select([sock], [], [], 0)
+            return not readable or bool(sock.recv(1, socket.MSG_PEEK))
+        except (OSError, ValueError):
+            return False
+
+    return alive
+
+
+def _ml_wait_turn(url, droppable=True):
+    """Waits for this call's turn to ML. Outside a request, or in the notices program's own, it is background work."""
+    kind = "/".join(part for part in urlsplit(url).path.split("/") if part and not any(c.isdigit() for c in part[1:]))
+    if not has_request_context() or request.path == "/api/ml/activity/resolve":
+        _ml_line.wait_turn(kind, background=True)
+    else:
+        _ml_line.wait_turn(kind, alive=_client_still_there() if droppable and request.method == "GET" else None)
 
 def ml_api_get(url, headers=None, params=None, max_retries=3):
     """GET a la API de ML con rate limiting y retry automático en 429."""
-    global _ml_api_last_call
-
     for attempt in range(max_retries):
-        # throttle: esperar si estamos muy rápido
-        with _ml_api_lock:
-            now = time.time()
-            wait = _ml_api_min_interval - (now - _ml_api_last_call)
-            if wait > 0:
-                time.sleep(wait)
-            _ml_api_last_call = time.time()
-
+        _ml_wait_turn(url)
         res = requests.get(url, headers=headers, params=params, timeout=ML_HTTP_TIMEOUT)
 
         if res.status_code == 429:
@@ -542,12 +577,13 @@ def _id_final(resource):
     return int(m.group(1)) if m else None
 
 
-def resolver_vinculo_actividad(topic, resource):
+def resolver_vinculo_actividad(topic, resource, get=None):
     """Devuelve (order_id, pack_id) para un evento, o (None, None).
 
     Best-effort a proposito: si ML no responde, el evento se registra igual sin
     vinculo. Un evento sin resolver se puede completar despues; uno perdido, no.
     """
+    get = get or ml_api_get
     try:
         if topic == "orders_v2":
             # El unico que no cuesta una llamada: el id esta en el path.
@@ -558,7 +594,7 @@ def resolver_vinculo_actividad(topic, resource):
             if envio_id is None:
                 return None, None
             url, _ = build_ml_api_url(f"/shipments/{envio_id}")
-            datos = ml_api_get(url, headers=_auth_header()).json()
+            datos = get(url, headers=_auth_header()).json()
             return datos.get("order_id"), None
 
         if topic == "post_purchase":
@@ -570,7 +606,7 @@ def resolver_vinculo_actividad(topic, resource):
                 return None, None
             claim_id = m.group(1)
             url, _ = build_ml_api_url(f"/post-purchase/v1/claims/{claim_id}")
-            datos = ml_api_get(url, headers=_auth_header()).json()
+            datos = get(url, headers=_auth_header()).json()
 
             if datos.get("resource") == "order":
                 return datos.get("resource_id"), None
@@ -583,7 +619,7 @@ def resolver_vinculo_actividad(topic, resource):
                 if envio_id is None:
                     return None, None
                 url, _ = build_ml_api_url(f"/shipments/{envio_id}")
-                envio = ml_api_get(url, headers=_auth_header()).json()
+                envio = get(url, headers=_auth_header()).json()
                 return envio.get("order_id"), None
 
             return None, None
@@ -596,7 +632,7 @@ def resolver_vinculo_actividad(topic, resource):
             url, motivo = build_mp_payment_url(str(pago_id))
             if url is None:
                 return None, None
-            datos = ml_api_get(url, headers=_auth_header()).json()
+            datos = get(url, headers=_auth_header()).json()
             return (datos.get("order") or {}).get("id"), None
 
         if topic == "messages":
@@ -608,13 +644,15 @@ def resolver_vinculo_actividad(topic, resource):
             url, motivo = build_ml_api_url(f"/messages/{resource}?tag=post_sale")
             if url is None:
                 return None, None
-            datos = ml_api_get(url, headers=_auth_header()).json()
+            datos = get(url, headers=_auth_header()).json()
             mensajes = datos.get("messages") or []
             for recurso in (mensajes[0].get("message_resources") or []) if mensajes else []:
                 if recurso.get("name") == "packs":
                     return None, int(recurso["id"])
             return None, None
 
+    except _MlNotNow:
+        raise
     except Exception as e:
         print(f"\u26a0\ufe0f No se pudo resolver el vinculo de {topic} {resource!r}: {e}")
 
@@ -638,7 +676,7 @@ ACTIVITY_PING_URL = os.getenv("ACTIVITY_PING_URL")
 ACTIVITY_PING_TOKEN = os.getenv("ACTIVITY_PING_TOKEN")
 
 # Ultimo intento de ping, para diagnostico. El unico que sabe si el ping llego es
-# este proceso: del lado del receptor no se ve si salio, y desde afuera no se ve
+# el proceso que lo manda (worker_notices): del lado del receptor no se ve si salio, y desde afuera no se ve
 # ni la configuracion ni la respuesta. Sin esto, saber si el circuito esta
 # cerrado exige entrar al servidor a mirar logs.
 _ultimo_ping = None
@@ -699,29 +737,6 @@ def notificar_actividad(topic):
         # Best-effort de verdad: no se reintenta ni se propaga. El pull cubre
         # el hueco sin que nadie se entere.
         print(f"\u26a0\ufe0f Ping de actividad fallido ({topic}): {e}")
-
-
-def registrar_actividad(evento):
-    """Guarda que una venta se movio. Idempotente por el _id de ML."""
-    topic = evento.get("topic")
-    if topic not in ACTIVITY_TOPICS:
-        return
-
-    resource = evento.get("resource") or ""
-    order_id, pack_id = resolver_vinculo_actividad(topic, resource)
-
-    with db_cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO ml_activity
-                (webhook_id, topic, resource, order_id, pack_id, sent, occurred_at)
-            VALUES (%s, %s, %s, %s, %s, %s, NOW())
-            ON CONFLICT (webhook_id) DO NOTHING
-            """,
-            (evento.get("_id"), topic, resource, order_id, pack_id, evento.get("sent")),
-        )
-
-    notificar_actividad(topic)
 
 
 def ml_claims_resource_permitido(resource):
@@ -1384,7 +1399,14 @@ def refresh_token():
         if ACCESS_TOKEN is not None and time.time() < EXPIRATION:
             return
 
-        _refresh_token_locked()
+        # worker_preview and worker_promos run this same code: the lock is in the database, not in the process.
+        with db_cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(7310424)")
+            tok = load_token_from_db() or {}
+            if tok.get("access_token") and time.time() < tok.get("expires_epoch", 0):
+                ACCESS_TOKEN, EXPIRATION = tok["access_token"], tok["expires_epoch"]
+                return
+            _refresh_token_locked()
 
 
 def _refresh_token_locked():
@@ -2570,7 +2592,7 @@ def webhook():
         if not evento:
             return "JSON inválido o vacío", 400
 
-        resource = evento.get("resource", "")
+        resource = evento.get("resource") or ""
         results = {
             "received_resource": resource,
             "insert_original": None,
@@ -2607,9 +2629,22 @@ def webhook():
                         _topics_cache["value"] = None
                         _topics_cache["expires_at"] = 0.0
 
+                    # Same transaction as the notice: stored both or none. worker_notices finishes it.
+                    topic = evento.get("topic")
+                    if topic in ACTIVITY_TOPICS:
+                        needs_ml = topic != "orders_v2" or _id_final(resource) is None
+                        cur.execute(
+                            """
+                            INSERT INTO ml_notice_queue (webhook_id, topic, resource, sent, needs_ml)
+                            VALUES (%s, %s, %s, %s, %s) ON CONFLICT (webhook_id) DO NOTHING
+                            """,
+                            (evento.get("_id"), topic, resource, evento.get("sent"), needs_ml),
+                        )
+
                 # Snapshot latest por (topic, resource), best-effort
                 if inserted_count > 0 and resource:
                     try:
+                        cur.execute("SAVEPOINT latest")
                         cur.execute(
                             """
                             INSERT INTO webhook_latest (topic, resource, webhook_id, received_at, payload)
@@ -2627,17 +2662,16 @@ def webhook():
                             ),
                         )
                     except Exception as e:
+                        # Without the savepoint, this failure would undo the notice itself in silence.
+                        cur.execute("ROLLBACK TO SAVEPOINT latest")
                         results["errors"].append(f"upsert_webhook_latest: {e}")
         except Exception as e:
-            results["errors"].append(f"insert_original: {e}")
+            print(f"❌ Aviso de ML sin guardar, ML lo reintenta: {e}")
+            return "Aviso no guardado", 503
 
-        # Marcar la actividad para los consumidores. Envuelto aparte: perder una
-        # fila de actividad es recuperable, pero no contestarle 200 a ML hace que
-        # reintente, y sus reintentos tienen limite.
-        try:
-            registrar_actividad(evento)
-        except Exception as e:
-            results["errors"].append(f"registrar_actividad: {e}")
+        # A notice ML sends again was already stored and queued: nothing else to do.
+        if inserted_count == 0:
+            return ("Evento repetido", 200) if not DEBUG_WEBHOOK else (jsonify(results), 200)
 
         # Refrescar preview del MISMO resource (no rompe el webhook si falla)
         try:
@@ -3396,14 +3430,81 @@ def ml_activity_read():
 
 
 
+class _MlNotNow(Exception):
+    pass
+
+
+@app.route("/api/ml/activity/resolve", methods=["GET"])
+def ml_activity_resolve():
+    """For worker_notices: the order or pack of a notice, in a background turn. 503 when ML cannot answer now."""
+    topic, resource = request.args.get("topic"), request.args.get("resource")
+    if topic not in ACTIVITY_TOPICS or not resource:
+        return jsonify({"error": "invalid topic or resource"}), 400
+    try:
+        get_token()  # the resolver would take a failed refresh for "it has no order"
+    except Exception as error:
+        print(f"⚠️ No se pudo resolver el vinculo de {topic}: {error}")
+        return jsonify({"error": "no token now"}), 503
+    try:
+        order_id, pack_id = resolver_vinculo_actividad(topic, resource, get=_ml_get_or_not_now)
+    except _MlNotNow:
+        return jsonify({"error": "ML cannot answer now"}), 503
+    return jsonify({"order_id": order_id, "pack_id": pack_id})
+
+
+def _ml_get_or_not_now(url, headers=None):
+    try:
+        res = ml_api_get(url, headers=headers, max_retries=1)
+    except requests.RequestException as error:
+        raise _MlNotNow() from error
+    if res.status_code == 429 or res.status_code == 401 or res.status_code >= 500:
+        raise _MlNotNow()
+    return res
+
+
+@app.route("/api/ml/queue-status", methods=["GET"])
+def ml_queue_status():
+    """How far behind the notices are and how long the line to ML is."""
+    with db_cursor() as cur:
+        cur.execute(
+            """
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE attempts > 1),
+                   COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(received_at)), 0)
+            FROM ml_notice_queue
+            """
+        )
+        pending, retrying, oldest = cur.fetchone()
+    return jsonify({
+        "notices": {"pending": pending, "retrying": retrying, "oldest_seconds": round(float(oldest))},
+        "line": _ml_line.status(),
+    })
+
+
+@app.errorhandler(ClientGone)
+def client_gone(_error):
+    return "Client closed the request", 499
+
+
+def _ping_guardado():
+    """The last ping of worker_notices, that sends them from its own process."""
+    try:
+        with db_cursor() as cur:
+            cur.execute("SELECT sent_at, topic, status, error FROM ml_activity_ping WHERE id = 1")
+            row = cur.fetchone()
+    except Exception as e:
+        print(f"\u26a0\ufe0f No se pudo leer el ultimo ping: {e}")
+        return None
+    return {"cuando": row[0].isoformat(), "topic": row[1], "status": row[2], "error": row[3]} if row else None
+
+
 @app.route("/api/ml/activity/ping-status", methods=["GET"])
 def ml_activity_ping_status():
     """Si el ping esta configurado y como salio el ultimo.
 
     Existe porque el circuito del ping no se puede verificar desde ninguno de los
     dos extremos: el receptor no ve si salio, y aca no se ve si lo aceptaron
-    salvo mirando logs en el servidor. El unico que sabe las dos cosas es este
-    proceso.
+    salvo mirando logs en el servidor. El ping lo manda worker_notices y deja
+    como salio en la base; aca se muestra.
 
     Nunca devuelve el token: del destino sale solo el host.
     """
@@ -3419,7 +3520,7 @@ def ml_activity_ping_status():
         "destino": destino,
         "token_presente": bool(ACTIVITY_PING_TOKEN),
         "topics": list(ACTIVITY_TOPICS),
-        "ultimo": _ultimo_ping,
+        "ultimo": _ultimo_ping or _ping_guardado(),
         # Aviso de recompute de precios de promos (mismo destino y token).
         "recompute_precios": {
             "configurado": bool(_promo_recompute_url()),
@@ -4620,17 +4721,12 @@ def _ml_promos_write(method, resource, json_body=None, extra_params=None):
     """POST/DELETE a seller-promotions. SINGLE-SHOT: no reintenta (toca precios reales).
     Un 5xx/timeout en escritura es ambiguo (no sabes si ML lo aplico), por eso no hay retry.
     Respeta el throttle global de ML. Devuelve (payload, status_code)."""
-    global _ml_api_last_call
     token = get_token()
     params = {k: v for k, v in request.args.items() if k != "app_version"}
     if extra_params:
         params.update(extra_params)
     params["app_version"] = "v2"
-    with _ml_api_lock:
-        wait = _ml_api_min_interval - (time.time() - _ml_api_last_call)
-        if wait > 0:
-            time.sleep(wait)
-        _ml_api_last_call = time.time()
+    _ml_wait_turn(f"https://api.mercadolibre.com{resource}", droppable=False)
     res = requests.request(
         method,
         f"https://api.mercadolibre.com{resource}",
@@ -4799,12 +4895,7 @@ PXQ_WRITE_AMBIGUOUS = "ambiguous"
 
 def _ml_pxq_throttle():
     """Respeta el throttle global de ML."""
-    global _ml_api_last_call
-    with _ml_api_lock:
-        wait = _ml_api_min_interval - (time.time() - _ml_api_last_call)
-        if wait > 0:
-            time.sleep(wait)
-        _ml_api_last_call = time.time()
+    _ml_wait_turn("https://api.mercadolibre.com/prices", droppable=False)
 
 
 def _ml_pxq_payload(res):

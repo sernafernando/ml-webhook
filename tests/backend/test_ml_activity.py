@@ -146,7 +146,7 @@ class _Cursor:
         q = " ".join(query.split())
         if "INSERT INTO webhooks" in q:
             self.rowcount = 1
-        elif "INSERT INTO ml_activity" in q:
+        elif "INSERT INTO ml_notice_queue" in q:
             self.db["actividad"].append(params)
             self.rowcount = 1
         elif "FROM ml_activity" in q:
@@ -184,7 +184,7 @@ def _evento(topic, resource, _id="abc-1"):
             "attempts": 1}
 
 
-def test_el_webhook_registra_actividad_de_un_topic_del_puente(entorno, monkeypatch):
+def test_el_webhook_encola_la_actividad_de_un_topic_del_puente(entorno, monkeypatch):
     client, db = entorno
 
     res = client.post("/webhook", json=_evento("orders_v2", "/orders/2000018323050910"))
@@ -201,17 +201,6 @@ def test_un_topic_fuera_del_puente_no_registra_nada(entorno, monkeypatch):
 
     assert res.status_code == 200
     assert db["actividad"] == []
-
-
-def test_si_registrar_la_actividad_falla_el_webhook_igual_responde_200(entorno, monkeypatch):
-    """Perder una fila de actividad es recuperable; que ML reintente porque no
-    le contestamos 200 es peor, y tiene limite."""
-    client, db = entorno
-    monkeypatch.setattr(app_module, "registrar_actividad",
-                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db caida")))
-
-    assert client.post("/webhook",
-                       json=_evento("orders_v2", "/orders/1")).status_code == 200
 
 
 # =====================================================================
@@ -396,16 +385,6 @@ def test_los_topics_de_catalogo_no_disparan_el_ping(monkeypatch, topic):
                         lambda *a, **k: pytest.fail("No debe salir ninguna request"))
 
     app_module.notificar_actividad(topic)
-
-
-def test_el_ping_sale_al_registrar_actividad(entorno, monkeypatch):
-    avisados = []
-    monkeypatch.setattr(app_module, "notificar_actividad", lambda t: avisados.append(t))
-    client, _ = entorno
-
-    client.post("/webhook", json=_evento("orders_v2", "/orders/1"))
-
-    assert avisados == ["orders_v2"]
 
 
 # =====================================================================

@@ -5,8 +5,10 @@ error, pero un cuelgue le come el worker. requests sin timeout espera para
 siempre, asi que un socket colgado del otro lado se lleva puesto al worker.
 """
 import ast
+import contextlib
 import threading
 import time
+import types
 
 import pytest
 
@@ -92,6 +94,8 @@ def token_vencido(monkeypatch):
     monkeypatch.setattr(app_module, "load_token_from_db",
                         lambda: {"refresh_token": "REFRESH-VIEJO"})
     monkeypatch.setattr(app_module, "save_token_to_db", lambda data: None)
+    # refresh_token toma el candado entre programas en la base antes de refrescar.
+    monkeypatch.setattr(app_module, "db_cursor", lambda: contextlib.nullcontext(types.SimpleNamespace(execute=lambda *_: None)))
 
 
 def test_refresh_token_manda_timeout(monkeypatch, token_vencido):
@@ -142,3 +146,14 @@ def test_refresh_token_no_se_estampida_al_arrancar(monkeypatch, token_vencido):
         h.join(timeout=10)
 
     assert len(posts) == 1, f"salieron {len(posts)} refresh en paralelo"
+
+
+def test_no_refresca_si_otro_programa_ya_lo_hizo(monkeypatch, token_vencido):
+    """Los workers corren este mismo codigo: el que esperaba el candado usa el token que dejo el primero."""
+    monkeypatch.setattr(app_module, "load_token_from_db",
+                        lambda: {"access_token": "DEL-OTRO", "expires_epoch": time.time() + 3600})
+    monkeypatch.setattr(app_module.requests, "post", lambda *a, **k: pytest.fail("no habia que refrescar"))
+
+    app_module.refresh_token()
+
+    assert app_module.ACCESS_TOKEN == "DEL-OTRO"
